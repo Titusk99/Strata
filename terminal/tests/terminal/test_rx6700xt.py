@@ -6,6 +6,19 @@ import qwen4_rx6700xt as runner
 
 
 class RadeonProfile(unittest.TestCase):
+    def test_gsq_keeps_target_and_routing(self):
+        baseline = runner.gsq_arguments(Path("models"), 4, False)
+        fast = runner.gsq_arguments(Path("models"), 4, True)
+        self.assertEqual(fast[:len(baseline)], baseline)
+        self.assertEqual(fast[len(baseline):], [
+            "--mtp-draft-vocab", str(runner.DATA / "draft_vocab_fr.bin"), "--mtp-q4", "all"])
+        self.assertIn("--deterministic", fast)
+        self.assertEqual(fast[fast.index("--pcie-frac") + 1], "1")
+        self.assertIn("IQ2_S", fast[fast.index("--native") + 1])
+        self.assertTrue(Path(fast[fast.index("--expert-profile") + 1]).is_file())
+        self.assertTrue(Path(fast[fast.index("--mtp-draft-vocab") + 1]).is_file())
+        self.assertNotIn("STRATA_VERIFY_DEVICE_HITS", runner.GSQ_ENV)
+
     def test_only_drafting_changes(self):
         def options(spec):
             args = runner.arguments(Path("models"), spec)

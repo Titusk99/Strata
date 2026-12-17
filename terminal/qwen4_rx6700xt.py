@@ -46,6 +46,49 @@ FAST_ENV = {
     "STRATA_VERIFY_ASYNC_LAUNCH": "1",
     "STRATA_RDNA23": "0",
 }
+GSQ = "GSQ-RCO-IQ2_S"
+DATA = Path(__file__).resolve().parent / "data"
+GSQ_ENV = {
+    **{k: v for k, v in FAST_ENV.items() if k != "STRATA_VERIFY_DEVICE_HITS"},
+    "STRATA_RDNA23": "1",
+    "STRATA_RDNA23_EXACT": "1",
+    "STRATA_SPEC_COST": "1",
+    "STRATA_MTP_HIP_PRIO": "1",
+    "STRATA_MTP_FUSE_HEAD_GR": "1",
+}
+
+
+def prepare_gsq(root):
+    import setup
+
+    p = root / "gsq"
+    files = family.gguf_files(GSQ)
+    for role in ("shard1", "shard2"):
+        name, size, digest = files[role]
+        path = p / name
+        with path.open("rb") as stream:
+            if path.stat().st_size != size or hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"Bad shard: {path}")
+    shard = p / files["shard1"][0]
+    setup.qwen4_gguf_prepare(p, shard, p / "pack", GSQ)
+    if not setup.qwen4_gguf_file_mtp_rt(p, GSQ, shard):
+        raise RuntimeError("Could not prepare GSQ draft layer")
+
+
+def gsq_arguments(root, spec, fast, ctx=8192):
+    p = root / "gsq"
+    args = family.gguf_engine_args(
+        p / family.gguf_trunk_view(GSQ), p / family.gguf_files(GSQ)["shard2"][0],
+        pack=p / "pack", profile=DATA / "qwen4_strp_ranks.bin", ctx=ctx,
+        kv="int8", backend="hip", mtp_rt=p / family.gguf_mtp_rt_name(GSQ),
+        spec_k=spec, vram_gb=12, ram_gb=32)
+    args[args.index("--prefill") + 1] = "512"
+    args[args.index("--vram-reserve-mib") + 1] = "1152"
+    args += ["--ple-io", "direct", "--prompt-cache", "0", "--ram-keep-gib", "7",
+             "--pcie-frac", "1", "--adapt-swaps", "96", "--adapt-every", "4", "--deterministic"]
+    if fast:
+        args += ["--mtp-draft-vocab", str(DATA / "draft_vocab_fr.bin"), "--mtp-q4", "all"]
+    return args
 
 
 def arguments(root, spec, fast=True):
@@ -98,17 +141,18 @@ class StreamingEngine(Eng):
         return line
 
 
-def run(root, tok, spec, prompts, count, label, fast=True, stream=False):
+def run(root, tok, spec, prompts, count, label, fast=True, stream=False, gsq=False, ctx=8192):
     engine_type = StreamingEngine if stream else Eng
-    engine = engine_type(str(root / "strata.exe"), arguments(root, spec, fast),
-                 env=FAST_ENV if fast else family.MAIN_ENV,
-                 log=root / f"{label}.log")
+    cmd = gsq_arguments(root, spec, fast, ctx) if gsq else arguments(root, spec, fast)
+    env = GSQ_ENV if gsq else FAST_ENV if fast else family.MAIN_ENV
+    engine = engine_type(str(root / "strata.exe"), cmd,
+                         env=env, log=root / f"{label}.log")
     try:
         engine.solo(encode(tok, "Bonjour"), 4)
         for text in prompts:
             ids = encode(tok, text)
-            if len(ids) + count > 8192:
-                raise ValueError("Prompt plus output exceeds 8192 tokens")
+            if len(ids) + count > ctx:
+                raise ValueError(f"Prompt plus output exceeds {ctx} tokens")
             if stream:
                 from tokenizers.decoders import DecodeStream
                 engine.tokenizer = tok
@@ -145,39 +189,57 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--prepare", action="store_true")
-    parser.add_argument("--prompt")
-    parser.add_argument("--interactive", action="store_true", help="Independent prompts, /quit exits")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prompt")
+    mode.add_argument("--prompt-file", type=Path, help="Read one UTF-8 prompt including newlines")
+    mode.add_argument("--interactive", action="store_true", help="Independent prompts, /quit exits")
     parser.add_argument("--baseline", action="store_true")
-    parser.add_argument("--spec", type=int, choices=[0, 2, 3], default=3)
+    parser.add_argument("--gsq", action="store_true", help="Use the separate IQ2_S model")
+    parser.add_argument("--spec", type=int, choices=[0, 2, 3, 4, 5])
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--context", type=int, choices=[8192, 32768], default=8192)
     args = parser.parse_args()
+    if args.context != 8192 and not args.gsq:
+        parser.error("Long context requires --gsq")
     root = args.folder.resolve()
+    if args.spec is None:
+        args.spec = 4 if args.gsq else 3
+    if args.gsq and not args.spec:
+        parser.error("GSQ profile requires MTP")
     if args.prepare:
-        prepare(root)
+        (prepare_gsq if args.gsq else prepare)(root)
     tok = Tokenizer.from_file(str(root / "tokenizer.json"))
+    if args.prompt_file:
+        args.prompt = args.prompt_file.read_text(encoding="utf-8-sig")
+    if args.prompt is not None and not args.prompt.strip():
+        parser.error("Empty prompt")
     if args.prompt or args.interactive:
         for _ in run(root, tok, args.spec, interactive() if args.interactive else [args.prompt],
-                     1024, "prompt", not args.baseline, stream=True):
+                     1024, "gsq-prompt" if args.gsq else "prompt", not args.baseline,
+                     stream=True, gsq=args.gsq, ctx=args.context):
             pass
         return
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     results = []
+    prefix = f"gsq-{args.context}-" if args.gsq else ""
+    report = root / f"{prefix}pairs.json"
     for i in range(args.rounds):
         for fast in ([False, True] if i % 2 == 0 else [True, False]):
             if b"League of Legends.exe" in subprocess.check_output(
                     ["tasklist", "/FI", "IMAGENAME eq League of Legends.exe"]):
                 raise SystemExit("Game running. Benchmark stopped.")
-            rows = list(run(root, tok, args.spec, PROMPTS, 256, f"pair-{i}-fast-{fast}", fast))
+            rows = list(run(root, tok, args.spec, PROMPTS, 256, f"{prefix}pair-{i}-fast-{fast}",
+                            fast, gsq=args.gsq, ctx=args.context))
             results.append(rows)
-            (root / "pairs.json").write_text(json.dumps(results, indent=2), encoding="utf8")
+            report.write_text(json.dumps(results, indent=2), encoding="utf8")
     for fast in (False, True):
         for index in range(len(PROMPTS)):
             samples = [r[index] for r in results if r[index]["fast"] == fast]
             print(fast, index, "median", {k: statistics.median(s[k] for s in samples)
                   for k in ("decode", "prefill", "first", "seconds")})
     if any(row["ids"] != results[0][j]["ids"] for rows in results for j, row in enumerate(rows)):
-        raise SystemExit("Greedy tokens differ. Inspect pairs.json before adopting a profile.")
+        raise SystemExit(f"Greedy tokens differ. Inspect {report} before adopting a profile.")
 
 
 if __name__ == "__main__":
